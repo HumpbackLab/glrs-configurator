@@ -1,5 +1,6 @@
 import './styles.css';
 import {DRIFT_DEFAULTS, DRIFT_FIELDS, validateDrift} from './drift.js';
+import {FEEDBACK_AXES, feedbackReversed, convertFeedbackFormat} from './flight-feedback.js';
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { t, setLocale, getLocale } from './i18n.js';
@@ -1181,6 +1182,7 @@ async function saveFlight(event) {
       throw new Error(t('error.accelScaleRange'));
     }
     delete nextConfig.pwm;
+    applyFlightFeedbackFormat(nextConfig, flightConfigValue('fc_feedback_reversed', null));
     await apiFetch('/config', {method: 'POST', body: JSON.stringify(nextConfig)});
     if (state.profileDraft) {
       state.profileDraft.flight = null;
@@ -1224,11 +1226,9 @@ function beginnerRatePidFromLevels(levels, reversed = [], servoDebounce = []) {
   return ratePid;
 }
 
-function readBeginnerRatePid(form) {
+function readBeginnerRatePid(form, reversed) {
   const levels = [0, 1, 2].map((axis) =>
     intOrDefault(form.elements[`beginner-sensitivity-${axis}`]?.value, 5));
-  const reversed = [0, 1, 2].map((axis) =>
-    Boolean(form.elements[`beginner-reverse-feedback-${axis}`]?.checked));
   const servoDebounce = [0, 1, 2].map((axis) =>
     Boolean(form.elements[`beginner-servo-debounce-${axis}`]?.checked));
   return beginnerRatePidFromLevels(levels, reversed, servoDebounce);
@@ -1243,15 +1243,62 @@ function canAdjustBeginnerRateFeedforward() {
   return index !== -1 && version[index] > threshold[index];
 }
 
-function readBeginnerRateFeedforward(form) {
-  const configured = flightConfigValue('fc_rate_ff', [0, 0, 0]);
-  return [0, 1, 2].map((axis) => {
+function readBeginnerRateFeedforward(form, configured, legacyReversal) {
+  return FEEDBACK_AXES.map((axis) => {
     const input = form.elements[`beginner-rate-ff-${axis}`];
+    const value = Number(configured[axis]) || 0;
     const magnitude = !input || input.hasAttribute('data-custom-rate-feedforward')
-      ? Math.abs(Number(configured[axis]) || 0)
-      : clamp(Number(input.value), 0, BEGINNER_RATE_FEEDFORWARD_MAX_LEVEL);
-    return magnitude && form.elements[`beginner-reverse-feedback-${axis}`]?.checked ? -magnitude : magnitude;
+      ? Math.abs(value) : clamp(Number(input.value), 0, BEGINNER_RATE_FEEDFORWARD_MAX_LEVEL);
+    const negative = legacyReversal ? legacyReversal[axis] : value < 0;
+    return magnitude && negative ? -magnitude : magnitude;
   });
+}
+
+function flightFeedbackConfig() {
+  return {
+    ratePid: flightConfigValue('fc_rate_pid', []),
+    rateFeedforward: flightConfigValue('fc_rate_ff', [0, 0, 0]),
+    feedbackReversed: flightConfigValue('fc_feedback_reversed', null),
+  };
+}
+
+function supportsSeparateFeedbackReversal() {
+  return Object.hasOwn(config(), 'fc_feedback_reversed');
+}
+
+function applyFlightFeedbackFormat(payload, reversed) {
+  const separate = supportsSeparateFeedbackReversal();
+  const feedback = convertFeedbackFormat({
+    ratePid: payload.fc_rate_pid,
+    rateFeedforward: payload.fc_rate_ff ?? [0, 0, 0],
+    feedbackReversed: reversed,
+  }, separate);
+  payload.fc_rate_pid = feedback.ratePid;
+  payload.fc_rate_ff = feedback.rateFeedforward;
+  if (separate) payload.fc_feedback_reversed = feedback.feedbackReversed;
+  else delete payload.fc_feedback_reversed;
+}
+
+function readBeginnerFlightFeedback(form, separate) {
+  const configured = convertFeedbackFormat(flightFeedbackConfig(), separate);
+  const reversed = FEEDBACK_AXES.map((axis) => form.elements[`beginner-reverse-feedback-${axis}`].checked);
+  let ratePid = readBeginnerRatePid(form, separate ? feedbackReversed(configured.ratePid, null) : reversed);
+  if (separate) {
+    const sensitivityChanged = FEEDBACK_AXES.map((axis) => {
+      const sensitivity = form.elements[`beginner-sensitivity-${axis}`];
+      const debounce = form.elements[`beginner-servo-debounce-${axis}`];
+      return sensitivity.value !== sensitivity.defaultValue || debounce.checked !== debounce.defaultChecked;
+    });
+    ratePid = ratePid.map((value, index) => sensitivityChanged[Math.floor(index / 4)]
+      ? value : configured.ratePid[index] ?? value);
+  }
+  return {
+    ratePid,
+    rateFeedforward: canAdjustBeginnerRateFeedforward()
+      ? readBeginnerRateFeedforward(form, configured.rateFeedforward, separate ? null : reversed)
+      : configured.rateFeedforward,
+    feedbackReversed: separate ? reversed : null,
+  };
 }
 
 function startBeginnerGuide() {
@@ -1296,6 +1343,7 @@ function beginnerGuideConfig() {
     ...(flight || {}),
     fc_orientation: orientationMatrixOrIdentity(state.orientationMatrix).map(round4),
   };
+  applyFlightFeedbackFormat(payload, (flight ? flight.fc_feedback_reversed : config().fc_feedback_reversed) ?? null);
   delete payload.fc_mixer_count;
   if (draft?.pwm) {
     payload.pwm = draft.pwm;
@@ -1337,13 +1385,16 @@ async function completeBeginnerGuide() {
 }
 
 async function saveBeginnerFlightOrientation(form) {
+  const separate = supportsSeparateFeedbackReversal();
+  const feedback = readBeginnerFlightFeedback(form, separate);
   const nextConfig = {
     ...config(),
     fc_orientation: orientationMatrixOrIdentity(state.orientationMatrix).map(round4),
-    fc_rate_pid: readBeginnerRatePid(form),
+    fc_rate_pid: feedback.ratePid,
   };
-  if (canAdjustBeginnerRateFeedforward()) {
-    nextConfig.fc_rate_ff = readBeginnerRateFeedforward(form);
+  if (separate) nextConfig.fc_feedback_reversed = feedback.feedbackReversed;
+  if (separate || canAdjustBeginnerRateFeedforward()) {
+    nextConfig.fc_rate_ff = feedback.rateFeedforward;
   } else {
     delete nextConfig.fc_rate_ff;
   }
@@ -1355,8 +1406,10 @@ async function saveBeginnerFlightOrientation(form) {
   await runBusy(async () => {
     if (Object.hasOwn(config(), 'fc_drift')) nextConfig.fc_drift = readDriftForm(form, nextConfig);
     await apiFetch('/config', {method: 'POST', body: JSON.stringify(nextConfig)});
-    if (state.profileDraft?.flight && nextConfig.fc_rate_ff) {
-      state.profileDraft.flight.fc_rate_ff = nextConfig.fc_rate_ff;
+    if (state.profileDraft?.flight) {
+      state.profileDraft.flight.fc_rate_pid = nextConfig.fc_rate_pid;
+      if (nextConfig.fc_rate_ff) state.profileDraft.flight.fc_rate_ff = nextConfig.fc_rate_ff;
+      state.profileDraft.flight.fc_feedback_reversed = nextConfig.fc_feedback_reversed ?? null;
     }
     markProfileSectionApplied('flight');
     await loadDevice();
@@ -2329,10 +2382,11 @@ function profilePwmOutputs() {
 
 function profileFlightConfig() {
   const form = document.querySelector('#flight-form');
-  const rateFeedforward = form && state.beginnerMode && canAdjustBeginnerRateFeedforward()
-    ? readBeginnerRateFeedforward(form)
-    : flightConfigValue('fc_rate_ff', [0, 0, 0]);
+  const configured = flightFeedbackConfig();
   if (!form || state.beginnerMode) {
+    const feedback = form ? readBeginnerFlightFeedback(
+      form, supportsSeparateFeedbackReversal() || Array.isArray(configured.feedbackReversed),
+    ) : configured;
     return {
       modeConditions: flightConfigValue('fc_mode_conditions', {}),
       arm: {
@@ -2341,8 +2395,7 @@ function profileFlightConfig() {
         range: flightConfigValue('fc_arm_range', [1700, 2100]),
       },
       drift: form && Object.hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
-      ratePid: flightConfigValue('fc_rate_pid', []),
-      rateFeedforward,
+      ...feedback,
       anglePid: flightConfigValue('fc_angle_pid', []),
       angleRateLimitsDps: flightConfigValue('fc_angle_rate_limits_dps', [100, 100]),
       dtermLpfHz: flightConfigValue('fc_dterm_lpf_hz', DEFAULT_DTERM_LPF_HZ),
@@ -2376,7 +2429,8 @@ function profileFlightConfig() {
     },
     drift: Object.hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
     ratePid: readNumGrid(form, 'fc_rate_pid', 3, 4),
-    rateFeedforward,
+    rateFeedforward: configured.rateFeedforward,
+    feedbackReversed: configured.feedbackReversed,
     anglePid: readNumGrid(form, 'fc_angle_pid', 3, 4),
     angleRateLimitsDps: [
       intOrDefault(form.fc_angle_rate_limit_roll_dps.value, 100),
@@ -2618,6 +2672,11 @@ function validateProfile(profile, {deviceAware = Boolean(state.configResponse)} 
     const orientation = validateOrientationMatrix(
       requireProfileArray(profile.flight.orientation, 'orientation', 9, -1.1, 1.1),
     );
+    const reversed = profile.flight.feedbackReversed ?? null;
+    if (reversed !== null && (!Array.isArray(reversed) || reversed.length !== FEEDBACK_AXES.length
+        || Array.from(reversed).some((value) => typeof value !== 'boolean'))) {
+      throw new Error(t('error.profileValue', {label: t('flight.beginnerReverseFeedback')}));
+    }
     draft.flight = {
       fc_mode_conditions: modeConditions,
       fc_arm_enabled: Boolean(arm.enabled),
@@ -2625,6 +2684,7 @@ function validateProfile(profile, {deviceAware = Boolean(state.configResponse)} 
       fc_arm_range: validateProfileRange(arm.range, 'ARM range'),
       fc_rate_pid: requireProfileArray(profile.flight.ratePid, 'Rate PID', 12, -327.68, 327.67),
       fc_rate_ff: requireProfileArray(profile.flight.rateFeedforward ?? [0, 0, 0], 'Rate FF', 3, -327.68, 327.67),
+      fc_feedback_reversed: reversed,
       fc_angle_pid: requireProfileArray(profile.flight.anglePid, 'Angle PID', 12, -327.68, 327.67),
       fc_angle_rate_limits_dps: angleRateLimitsDps,
       fc_dterm_lpf_hz: dtermLpfHz,
@@ -4179,6 +4239,7 @@ function renderFlight() {
   const matrix = orientationMatrixOrIdentity(state.orientationMatrix);
   const installEuler = installEulerFromOrientationMatrix(matrix);
   if (state.beginnerMode) {
+    const reversed = feedbackReversed(ratePid, flightConfigValue('fc_feedback_reversed', null));
     const sensitivityAxes = [
       ['roll', t('flight.roll'), ratePid[0]],
       ['pitch', t('flight.pitch'), ratePid[4]],
@@ -4201,7 +4262,7 @@ function renderFlight() {
                     <input id="beginner-sensitivity-${axis}" name="beginner-sensitivity-${axisIndex}" data-beginner-sensitivity="${axis}" type="range" min="1" max="10" step="1" value="${level}">
                   </label>
                   <div class="beginner-feedback-options">
-                    <label class="beginner-reverse-feedback"><input name="beginner-reverse-feedback-${axisIndex}" type="checkbox" ${checked(Number(gain) < 0)}><span>${t('flight.beginnerReverseFeedback')}</span></label>
+                    <label class="beginner-reverse-feedback"><input name="beginner-reverse-feedback-${axisIndex}" type="checkbox" ${checked(reversed[axisIndex])}><span>${t('flight.beginnerReverseFeedback')}</span></label>
                     <label class="beginner-reverse-feedback"><input name="beginner-servo-debounce-${axisIndex}" type="checkbox" ${checked(Number(ratePid[axisIndex * 4 + 2]) === 0)}><span>${t('flight.beginnerServoDebounce')}</span></label>
                   </div>
                 </div>`;

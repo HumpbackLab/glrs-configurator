@@ -240,7 +240,7 @@
     "rateFeedforwardFirmwareRequired": "Adjusting feedforward requires receiver firmware newer than {threshold}. Current firmware is {current}.",
     "beginnerSensitivity": "Sensitivity (feedback strength)",
     "beginnerSensitivityValue": "Level {level}",
-    "beginnerReverseFeedback": "Reverse feedback",
+    "beginnerReverseFeedback": "Reverse",
     "beginnerServoDebounce": "Servo jitter reduction",
     "angleRateLimits": "ANGLE Rate Limits",
     "angleRateLimitsHelp": "Limits the Roll and Pitch angular-rate targets produced by the outer angle loop. Default: 100°/s per axis.",
