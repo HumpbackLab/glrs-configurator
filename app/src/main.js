@@ -16,6 +16,8 @@ const BEGINNER_RATE_PID_BASE = [
   2, 0.6, 0.05, 50,
 ];
 const BEGINNER_SENSITIVITY_GAINS = [0.5, 0.625, 0.75, 0.875, 1, 1.2, 1.4, 1.6, 1.8, 2];
+const BEGINNER_RATE_FEEDFORWARD_MAX_LEVEL = 5;
+const BEGINNER_RATE_FEEDFORWARD_VERSION_THRESHOLD = [1, 0, 3];
 const PROFILE_FORMAT = 'gyro-elrs-profile';
 const PROFILE_VERSION = 1;
 const PROFILE_SUBMISSION_FORMAT = 'gyro-elrs-profile-submission';
@@ -1106,7 +1108,7 @@ async function saveFlight(event) {
     if (armStart < 900 || armEnd > 2100 || armStart >= armEnd) throw new Error(`${t('message.invalidRange')}: ARM`);
     nextConfig.fc_arm_range = [armStart, armEnd];
     nextConfig.fc_rate_pid = readNumGrid(form, 'fc_rate_pid', 3, 4);
-    nextConfig.fc_rate_ff = readNumGrid(form, 'fc_rate_ff', 3, 1);
+    nextConfig.fc_rate_ff = flightConfigValue('fc_rate_ff', [0, 0, 0]);
     const angleEnabled = form.fc_angle_enabled.checked;
     if (angleEnabled) {
       nextConfig.fc_angle_pid = readNumGrid(form, 'fc_angle_pid', 3, 4);
@@ -1205,11 +1207,23 @@ function readBeginnerRatePid(form) {
   return beginnerRatePidFromLevels(levels, reversed, servoDebounce);
 }
 
+function canAdjustBeginnerRateFeedforward() {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?=$|[\s_+-])/i.exec(state.target?.version?.trim() || '');
+  if (!match) return false;
+  const version = match.slice(1).map(Number);
+  const threshold = BEGINNER_RATE_FEEDFORWARD_VERSION_THRESHOLD;
+  const index = version.findIndex((part, index) => part !== threshold[index]);
+  return index !== -1 && version[index] > threshold[index];
+}
+
 function readBeginnerRateFeedforward(form) {
   const configured = flightConfigValue('fc_rate_ff', [0, 0, 0]);
   return [0, 1, 2].map((axis) => {
-    const magnitude = Math.abs(Number(configured[axis]) || 0);
-    return form.elements[`beginner-reverse-feedback-${axis}`]?.checked ? -magnitude : magnitude;
+    const input = form.elements[`beginner-rate-ff-${axis}`];
+    const magnitude = !input || input.hasAttribute('data-custom-rate-feedforward')
+      ? Math.abs(Number(configured[axis]) || 0)
+      : clamp(Number(input.value), 0, BEGINNER_RATE_FEEDFORWARD_MAX_LEVEL);
+    return magnitude && form.elements[`beginner-reverse-feedback-${axis}`]?.checked ? -magnitude : magnitude;
   });
 }
 
@@ -1300,8 +1314,12 @@ async function saveBeginnerFlightOrientation(form) {
     ...config(),
     fc_orientation: orientationMatrixOrIdentity(state.orientationMatrix).map(round4),
     fc_rate_pid: readBeginnerRatePid(form),
-    fc_rate_ff: readBeginnerRateFeedforward(form),
   };
+  if (canAdjustBeginnerRateFeedforward()) {
+    nextConfig.fc_rate_ff = readBeginnerRateFeedforward(form);
+  } else {
+    delete nextConfig.fc_rate_ff;
+  }
   // The configuration read endpoint exposes PWM entries as objects with
   // metadata, while the write endpoint expects an array of raw integers.
   // Beginner mode does not edit PWM, so leave it out and preserve it on the
@@ -1310,6 +1328,9 @@ async function saveBeginnerFlightOrientation(form) {
   await runBusy(async () => {
     if (Object.hasOwn(config(), 'fc_drift')) nextConfig.fc_drift = readDriftForm(form, nextConfig);
     await apiFetch('/config', {method: 'POST', body: JSON.stringify(nextConfig)});
+    if (state.profileDraft?.flight && nextConfig.fc_rate_ff) {
+      state.profileDraft.flight.fc_rate_ff = nextConfig.fc_rate_ff;
+    }
     markProfileSectionApplied('flight');
     await loadDevice();
   }, t('message.flightSaved'));
@@ -2281,6 +2302,9 @@ function profilePwmOutputs() {
 
 function profileFlightConfig() {
   const form = document.querySelector('#flight-form');
+  const rateFeedforward = form && state.beginnerMode && canAdjustBeginnerRateFeedforward()
+    ? readBeginnerRateFeedforward(form)
+    : flightConfigValue('fc_rate_ff', [0, 0, 0]);
   if (!form || state.beginnerMode) {
     return {
       modeConditions: flightConfigValue('fc_mode_conditions', {}),
@@ -2291,7 +2315,7 @@ function profileFlightConfig() {
       },
       drift: form && Object.hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
       ratePid: flightConfigValue('fc_rate_pid', []),
-      rateFeedforward: flightConfigValue('fc_rate_ff', [0, 0, 0]),
+      rateFeedforward,
       anglePid: flightConfigValue('fc_angle_pid', []),
       angleRateLimitsDps: flightConfigValue('fc_angle_rate_limits_dps', [100, 100]),
       dtermLpfHz: flightConfigValue('fc_dterm_lpf_hz', DEFAULT_DTERM_LPF_HZ),
@@ -2325,7 +2349,7 @@ function profileFlightConfig() {
     },
     drift: Object.hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
     ratePid: readNumGrid(form, 'fc_rate_pid', 3, 4),
-    rateFeedforward: readNumGrid(form, 'fc_rate_ff', 3, 1),
+    rateFeedforward,
     anglePid: readNumGrid(form, 'fc_angle_pid', 3, 4),
     angleRateLimitsDps: [
       intOrDefault(form.fc_angle_rate_limit_roll_dps.value, 100),
@@ -4068,10 +4092,36 @@ function syncDriftParameterMode() {
   syncDriftBeginnerSummary();
 }
 
+function renderBeginnerRateFeedforward() {
+  const configured = flightConfigValue('fc_rate_ff', [0, 0, 0]);
+  return `
+    <section class="beginner-sensitivity-card" data-beginner-rate-feedforward>
+      <div class="beginner-sensitivity-header">
+        <h3>${t('flight.rateFeedforward')}</h3>
+        <p>${t('flight.rateFeedforwardHelp')}</p>
+        <p class="message error" data-rate-feedforward-version-warning role="alert" hidden></p>
+      </div>
+      <div class="beginner-sensitivity-grid">
+        ${['roll', 'pitch', 'yaw'].map((axis, index) => {
+          const magnitude = Number(Math.abs(Number(configured[index]) || 0).toFixed(2));
+          const level = clamp(Math.round(magnitude), 0, BEGINNER_RATE_FEEDFORWARD_MAX_LEVEL);
+          const custom = magnitude !== level;
+          const valueText = custom ? t('flight.rateFeedforwardCustom', {gain: magnitude})
+            : t('flight.beginnerSensitivityValue', {level});
+          const id = `beginner-rate-ff-${axis}`;
+          return `<label class="beginner-sensitivity-field" for="${id}">
+            <span class="beginner-sensitivity-label"><strong id="${id}-label">${t(`flight.${axis}`)}</strong><output for="${id}">${escapeHtml(valueText)}</output></span>
+            <input id="${id}" name="beginner-rate-ff-${index}" type="range" min="0" max="${BEGINNER_RATE_FEEDFORWARD_MAX_LEVEL}" step="1" value="${level}"
+              aria-labelledby="${id}-label" aria-valuetext="${escapeHtml(valueText)}" ${custom ? 'data-custom-rate-feedforward' : ''}>
+          </label>`;
+        }).join('')}
+      </div>
+    </section>`;
+}
+
 function renderFlight() {
   const motors = motorCount();
   const ratePid = flightConfigValue('fc_rate_pid', []);
-  const rateFeedforward = flightConfigValue('fc_rate_ff', [0, 0, 0]);
   const anglePid = flightConfigValue('fc_angle_pid', []);
   const angleRateLimits = flightConfigValue('fc_angle_rate_limits_dps', [100, 100]);
   const dtermLpfHz = flightConfigValue('fc_dterm_lpf_hz', DEFAULT_DTERM_LPF_HZ);
@@ -4118,6 +4168,7 @@ function renderFlight() {
               }).join('')}
             </div>
           </section>
+          ${renderBeginnerRateFeedforward()}
           ${renderOrientationCalibration(installEuler)}
           ${renderDriftSwitch()}
           ${renderDriftCard()}
@@ -4182,10 +4233,6 @@ function renderFlight() {
         <section class="flight-setting-card">
           <div class="flight-setting-card-header"><h3>${t('flight.ratePid')}</h3><p>${t('flight.ratePidHelp')}</p></div>
           <div class="flight-setting-card-body">${renderNumGrid('fc_rate_pid', [t('flight.roll'), t('flight.pitch'), t('flight.yaw')], [t('flight.kp'), t('flight.ki'), t('flight.kd'), t('flight.iLimit')], ratePid, {rowHeader: t('flight.axis')})}</div>
-        </section>
-        <section class="flight-setting-card">
-          <div class="flight-setting-card-header"><h3>${t('flight.rateFeedforward')}</h3><p>${t('flight.rateFeedforwardHelp')}</p></div>
-          <div class="flight-setting-card-body">${renderNumGrid('fc_rate_ff', [t('flight.roll'), t('flight.pitch'), t('flight.yaw')], [t('flight.kff')], rateFeedforward, {rowHeader: t('flight.axis')})}</div>
         </section>
         <section class="flight-setting-card angle-rate-limit-card" id="angle-rate-limit-card" data-angle-setting style="display:${angleEnabled ? 'block' : 'none'}">
           <div class="flight-setting-card-header"><h3>${t('flight.angleRateLimits')}</h3><p>${t('flight.angleRateLimitsHelp')}</p></div>
@@ -5151,6 +5198,25 @@ function wireEvents() {
       const output = document.querySelector(`[data-beginner-sensitivity-output="${input.dataset.beginnerSensitivity}"]`);
       if (output) output.textContent = t('flight.beginnerSensitivityValue', {level: input.value});
     });
+  });
+  document.querySelector('[data-beginner-rate-feedforward]')?.addEventListener('input', (event) => {
+    const input = event.target;
+    if (!canAdjustBeginnerRateFeedforward()) {
+      input.value = input.defaultValue;
+      const warning = event.currentTarget.querySelector('[data-rate-feedforward-version-warning]');
+      if (warning.hidden) {
+        warning.textContent = t('flight.rateFeedforwardFirmwareRequired', {
+          threshold: `v${BEGINNER_RATE_FEEDFORWARD_VERSION_THRESHOLD.join('.')}`,
+          current: state.target?.version || t('value.unknown'),
+        });
+        warning.hidden = false;
+      }
+      return;
+    }
+    input.removeAttribute('data-custom-rate-feedforward');
+    const valueText = t('flight.beginnerSensitivityValue', {level: input.value});
+    input.setAttribute('aria-valuetext', valueText);
+    input.labels[0].querySelector('output').value = valueText;
   });
   document.querySelector('#hardware-form')?.addEventListener('submit', saveHardwareJson);
   document.querySelector('#wifi-form')?.addEventListener('submit', saveHomeNetwork);
