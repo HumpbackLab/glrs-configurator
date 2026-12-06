@@ -78,6 +78,7 @@ const state = {
   uploadProgress: null,
   updateSource: loadUpdateSource(),
   beginnerMode: loadBeginnerMode(),
+  beginnerPwmBrushless: false,
   beginnerGuide: {active: false, step: 0},
   appUpdate: {
     status: 'idle',
@@ -227,6 +228,11 @@ const serial1Protocols = [
   ['8', 'Tramp'],
   ['9', 'SmartAudio'],
 ];
+
+const PWM_MODE_50_HZ = 0;
+const PWM_MODE_10_KHZ_DUTY = 6;
+const PWM_MODE_SHIFT = 15;
+const PWM_MODE_MASK = 15;
 
 const pwmModes = [
   '50Hz',
@@ -559,6 +565,11 @@ function pwmConnected() {
   return !!state.target;
 }
 
+function canSaveBeginnerPwm(useBrushlessMotor) {
+  return pwmConnected() && !state.busy && !state.profileImportError
+    && (useBrushlessMotor || Boolean(state.profileDraft?.pwm?.length));
+}
+
 function pwmEntries() {
   const raw = Array.isArray(config().pwm) ? config().pwm : [];
   if (raw.length > 0) {
@@ -611,7 +622,7 @@ function decodePwmConfig(rawValue) {
     failsafe: (raw & 1023) + 988,
     inputChannel: (raw >> 10) & 15,
     inverted: ((raw >> 14) & 1) === 1,
-    mode: (raw >> 15) & 15,
+    mode: (raw >> PWM_MODE_SHIFT) & PWM_MODE_MASK,
     narrow: ((raw >> 19) & 1) === 1,
     failsafeMode: (raw >> 20) & 3,
     signalPolarityInverted: ((raw >> 22) & 1) === 1,
@@ -622,13 +633,13 @@ function decodePwmConfig(rawValue) {
 function encodePwmConfig(decoded) {
   const failsafe = Math.max(988, Math.min(2011, intOrDefault(decoded.failsafe, 1500)));
   const inputChannel = Math.max(0, Math.min(15, intOrDefault(decoded.inputChannel, 0)));
-  const mode = Math.max(0, Math.min(15, intOrDefault(decoded.mode, 0)));
+  const mode = Math.max(0, Math.min(PWM_MODE_MASK, intOrDefault(decoded.mode, 0)));
   const failsafeMode = Math.max(0, Math.min(3, intOrDefault(decoded.failsafeMode, 0)));
   const invert = decoded.inverted ? 1 : 0;
   const narrow = decoded.narrow ? 1 : 0;
   const signalPolarityInverted = decoded.signalPolarityInverted ? 1 : 0;
   const mixerMode = decoded.mixerMode ? 1 : 0;
-  return (mixerMode << 23) | (signalPolarityInverted << 22) | (narrow << 19) | (failsafeMode << 20) | (mode << 15) | (invert << 14) | (inputChannel << 10) | (failsafe - 988);
+  return (mixerMode << 23) | (signalPolarityInverted << 22) | (narrow << 19) | (failsafeMode << 20) | (mode << PWM_MODE_SHIFT) | (invert << 14) | (inputChannel << 10) | (failsafe - 988);
 }
 
 function pwmModeAllowed(features, mode) {
@@ -1040,6 +1051,7 @@ async function savePwm(event) {
 
   await runBusy(async () => {
     await apiFetch('/config', {method: 'POST', body: JSON.stringify(payload)});
+    state.beginnerPwmBrushless = false;
     if (state.profileDraft) {
       state.profileDraft.pwm = null;
       state.profileDraft.pwmLimits = null;
@@ -1051,21 +1063,36 @@ async function savePwm(event) {
   }, t('message.pwmSaved'));
 }
 
-async function saveBeginnerPwm() {
-  if (!pwmConnected() || !state.profileDraft?.pwm?.length || state.profileImportError) return;
-  const payload = {
-    ...config(),
-    pwm: state.profileDraft.pwm,
-    fc_pwm_output_limits: state.profileDraft.pwmLimits,
-    'serial1-protocol': state.profileDraft.serial1Protocol,
-  };
+async function saveBeginnerPwm(event) {
+  event.preventDefault();
+  const useBrushlessMotor = event.currentTarget.elements.brushless?.checked === true;
+  if (!canSaveBeginnerPwm(useBrushlessMotor)) return;
+
+  const draft = state.profileDraft;
+  const payload = {...config()};
+  if (useBrushlessMotor) {
+    payload.pwm = pwmEntries().map(({config: raw}) => {
+      if (decodePwmConfig(raw).mode !== PWM_MODE_10_KHZ_DUTY) return raw;
+      return ((raw & ~(PWM_MODE_MASK << PWM_MODE_SHIFT)) | (PWM_MODE_50_HZ << PWM_MODE_SHIFT)) >>> 0;
+    });
+  } else {
+    payload.pwm = draft.pwm;
+  }
+  if (draft?.pwm?.length) {
+    payload.fc_pwm_output_limits = draft.pwmLimits;
+    payload['serial1-protocol'] = draft.serial1Protocol;
+  }
+
   await runBusy(async () => {
     await apiFetch('/config', {method: 'POST', body: JSON.stringify(payload)});
-    state.profileDraft.pwm = null;
-    state.profileDraft.pwmLimits = null;
-    state.profileDraft.serial1Protocol = null;
-    if (!state.profileDraft.flight) state.profileDraft = null;
-    markProfileSectionApplied('pwm');
+    state.beginnerPwmBrushless = false;
+    if (draft?.pwm) {
+      draft.pwm = null;
+      draft.pwmLimits = null;
+      draft.serial1Protocol = null;
+      if (!draft.flight) state.profileDraft = null;
+      markProfileSectionApplied('pwm');
+    }
     await loadDevice();
   }, t('message.pwmSaved'));
 }
@@ -2617,6 +2644,7 @@ function validateProfile(profile, {deviceAware = Boolean(state.configResponse)} 
 
 function applyImportedProfile(profile) {
   const {draft, warnings} = validateProfile(profile);
+  state.beginnerPwmBrushless = false;
   state.profileDraft = draft;
   state.profileOriginal = structuredClone(profile);
   state.profileCompatibility = structuredClone(profile.compatibility || {});
@@ -2641,6 +2669,7 @@ async function importProfileFile(file) {
 }
 
 function discardProfileDraft() {
+  state.beginnerPwmBrushless = false;
   state.profileDraft = null;
   state.profileOriginal = null;
   state.profileCompatibility = null;
@@ -3567,16 +3596,27 @@ function renderPwm() {
     const usageProfile = currentCommunityUsageProfile();
     const usage = communityUsageInstructions(usageProfile);
     const hasMixer = Array.isArray(usageProfile.flight.mixer) && usageProfile.flight.mixer.length > 0;
-    const canSave = Boolean(state.profileDraft?.pwm?.length) && pwmConnected() && !state.profileImportError;
+    const hasDutyOutput = pwmEntries().some(({config: raw}) => decodePwmConfig(raw).mode === PWM_MODE_10_KHZ_DUTY);
+    const useBrushlessMotor = hasDutyOutput && state.beginnerPwmBrushless;
     return `
       <section class="panel beginner-pwm-panel">
         <h2>${t('pwm.heading')}</h2>
-        <div class="notice">${t('pwm.beginnerModeUnsupported')}</div>
+        <div class="notice">${t('pwm.beginnerModeDetails')}</div>
+        ${!pwmConnected() ? `<div class="notice">${t('pwm.offlineNotice')}</div>` : ''}
+        ${state.profileImportError ? `<div class="message error">${escapeHtml(t('profile.deviceIncompatible', {message: state.profileImportError}))}</div>` : ''}
         <div class="community-usage beginner-pwm-usage">
           <strong>${t('community.catalog.usageHeading')}</strong>
           ${!hasMixer ? `<div class="helper">${t('pwm.beginnerModeNoMixer')}</div>` : usage.length ? `<ul>${usage.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>` : `<div class="helper">${t('community.catalog.usageEmpty')}</div>`}
         </div>
-        <div class="actions"><button class="primary" type="button" data-action="beginner-pwm-save" ${state.busy || !canSave ? 'disabled' : ''}>${t('action.save')}</button></div>
+        <form id="beginner-pwm-form">
+          ${hasDutyOutput ? `
+            <div class="check">
+              <input id="beginner-pwm-brushless" name="brushless" type="checkbox" aria-describedby="beginner-pwm-brushless-help" ${checked(useBrushlessMotor)} ${disabled(state.busy)}>
+              <label for="beginner-pwm-brushless">${t('pwm.brushlessMotor')}</label>
+            </div>
+            <div id="beginner-pwm-brushless-help" class="helper">${t('pwm.brushlessMotorHelp')}</div>` : ''}
+          <div class="actions"><button class="primary" type="submit" ${disabled(!canSaveBeginnerPwm(useBrushlessMotor))}>${t('action.save')}</button></div>
+        </form>
       </section>`;
   }
   const entries = pwmEntries();
@@ -5139,7 +5179,11 @@ function wireEvents() {
 
   document.querySelector('#connect-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
-    state.apiBase = normalizeApiBase(new FormData(event.currentTarget).get('api'));
+    const apiBase = normalizeApiBase(new FormData(event.currentTarget).get('api'));
+    if (apiBase !== state.apiBase && !state.profileDraft?.pwm?.length) {
+      state.beginnerPwmBrushless = false;
+    }
+    state.apiBase = apiBase;
     localStorage.setItem(API_STORAGE_KEY, state.apiBase);
     void connectDevice(t('message.connected'));
   });
@@ -5188,6 +5232,12 @@ function wireEvents() {
   document.querySelector('#runtime-form')?.addEventListener('submit', saveRuntime);
   document.querySelector('#model-form')?.addEventListener('submit', saveModel);
   document.querySelector('#pwm-form')?.addEventListener('submit', savePwm);
+  const beginnerPwmForm = document.querySelector('#beginner-pwm-form');
+  beginnerPwmForm?.addEventListener('submit', saveBeginnerPwm);
+  beginnerPwmForm?.elements.brushless?.addEventListener('change', (event) => {
+    state.beginnerPwmBrushless = event.target.checked;
+    beginnerPwmForm.querySelector('button[type="submit"]').disabled = !canSaveBeginnerPwm(state.beginnerPwmBrushless);
+  });
   document.querySelector('#flight-form')?.addEventListener('submit', saveFlight);
   document.querySelector('#flight-form')?.addEventListener('click', (event) => {
     const button = event.target.closest('[data-remove-mixer-row]');
@@ -5390,7 +5440,6 @@ function wireEvents() {
       if (action === 'community-close') closeCommunitySubmission();
       if (action === 'beginner-guide-start') startBeginnerGuide();
       if (action === 'beginner-guide-cancel') cancelBeginnerGuide();
-      if (action === 'beginner-pwm-save') void saveBeginnerPwm();
     });
   });
 }
