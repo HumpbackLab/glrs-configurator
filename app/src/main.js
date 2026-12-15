@@ -331,7 +331,7 @@ function apiUrl(path) {
 async function apiFetch(path, options = {}) {
   if (path === '/config' && options.method === 'POST' && options.body) {
     const payload = JSON.parse(options.body);
-    if (!Object.hasOwn(config(), 'fc_drift')) delete payload.fc_drift;
+    if (!hasOwn(config(), 'fc_drift')) delete payload.fc_drift;
     options = {...options, body: JSON.stringify(payload)};
   }
   const controller = new AbortController();
@@ -448,6 +448,11 @@ async function runBusy(task, successText) {
     state.busy = false;
     render();
   }
+}
+
+function hasOwn(object, key) {
+  // Android WebView versions before 93 lack Object.hasOwn.
+  return Object.prototype.hasOwnProperty.call(object, key);
 }
 
 function config() {
@@ -796,7 +801,7 @@ async function loadDevice() {
   state.connectionStatus = 'connected';
   connectionHealthFailures = 0;
   state.configResponse = configResponse;
-  state.driftStatus = Object.hasOwn(config(), 'fc_drift')
+  state.driftStatus = hasOwn(config(), 'fc_drift')
     ? (await apiFetch('/status.json', {timeout: 2000}).catch(() => null))?.drift ?? null : null;
   state.hardware = hardwareResponse;
   const am32Status = await apiFetch('/am32/status', {timeout: 2000}).catch(() => null);
@@ -907,7 +912,7 @@ async function checkConnectionHealth() {
   if (state.connectionStatus !== 'connected' || state.busy || connectionHealthInFlight) return;
   connectionHealthInFlight = true;
   try {
-    if (Object.hasOwn(config(), 'fc_drift') && ['status', 'flight'].includes(state.tab)) {
+    if (hasOwn(config(), 'fc_drift') && ['status', 'flight'].includes(state.tab)) {
       const status = await apiFetch('/status.json', {timeout: CONNECTION_HEALTH_TIMEOUT_MS, cache: 'no-store'});
       state.driftStatus = status?.drift ?? null;
       document.querySelectorAll('[data-drift-status]').forEach((node) => { node.innerHTML = driftStatusHtml(); });
@@ -949,7 +954,7 @@ function configValue(key, fallback) {
 
 function flightConfigValue(key, fallback) {
   const draft = state.profileDraft?.flight;
-  if (draft && Object.hasOwn(draft, key)) return draft[key];
+  if (draft && hasOwn(draft, key)) return draft[key];
   return configValue(key, fallback);
 }
 
@@ -1167,7 +1172,7 @@ async function saveFlight(event) {
     nextConfig.fc_gyro_bias_mode = intOrDefault(form.fc_gyro_bias_mode.value, 0);
     nextConfig.fc_mixer = readNumGrid(form, 'fc_mixer', motorCount(), 4);
     nextConfig.fc_mixer_servos = readMixerServos(form, motorCount());
-    if (Object.hasOwn(config(), "fc_drift")) nextConfig.fc_drift = readDriftForm(form, nextConfig);
+    if (hasOwn(config(), 'fc_drift')) nextConfig.fc_drift = readDriftForm(form, nextConfig);
     nextConfig.fc_orientation = orientationMatrixOrIdentity(state.orientationMatrix).map(round4);
     nextConfig.fc_gyro_bias = readNumGrid(form, 'fc_gyro_bias', 1, 3);
     nextConfig.fc_accel_bias = readNumGrid(form, 'fc_accel_bias', 1, 3);
@@ -1263,7 +1268,7 @@ function flightFeedbackConfig() {
 }
 
 function supportsSeparateFeedbackReversal() {
-  return Object.hasOwn(config(), 'fc_feedback_reversed');
+  return hasOwn(config(), 'fc_feedback_reversed');
 }
 
 function applyFlightFeedbackFormat(payload, reversed) {
@@ -1404,7 +1409,7 @@ async function saveBeginnerFlightOrientation(form) {
   // receiver instead of sending the read-only object representation back.
   delete nextConfig.pwm;
   await runBusy(async () => {
-    if (Object.hasOwn(config(), 'fc_drift')) nextConfig.fc_drift = readDriftForm(form, nextConfig);
+    if (hasOwn(config(), 'fc_drift')) nextConfig.fc_drift = readDriftForm(form, nextConfig);
     await apiFetch('/config', {method: 'POST', body: JSON.stringify(nextConfig)});
     if (state.profileDraft?.flight) {
       state.profileDraft.flight.fc_rate_pid = nextConfig.fc_rate_pid;
@@ -2394,7 +2399,7 @@ function profileFlightConfig() {
         channel: flightConfigValue('fc_arm_channel', 5),
         range: flightConfigValue('fc_arm_range', [1700, 2100]),
       },
-      drift: form && Object.hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
+      drift: form && hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
       ...feedback,
       anglePid: flightConfigValue('fc_angle_pid', []),
       angleRateLimitsDps: flightConfigValue('fc_angle_rate_limits_dps', [100, 100]),
@@ -2427,7 +2432,7 @@ function profileFlightConfig() {
         intOrDefault(form.fc_arm_end.value, 0),
       ],
     },
-    drift: Object.hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
+    drift: hasOwn(config(), 'fc_drift') ? readDriftForm(form) : flightConfigValue('fc_drift', DRIFT_DEFAULTS),
     ratePid: readNumGrid(form, 'fc_rate_pid', 3, 4),
     rateFeedforward: configured.rateFeedforward,
     feedbackReversed: configured.feedbackReversed,
@@ -3296,7 +3301,7 @@ async function handleCommunityProfileAction(action, id) {
     render();
     return;
   }
-  if (action === 'usage' && Object.hasOwn(state.communityCatalog.usageById, id)) {
+  if (action === 'usage' && hasOwn(state.communityCatalog.usageById, id)) {
     state.communityCatalog.usageProfileId = id;
     render();
     return;
@@ -3575,7 +3580,7 @@ function renderStatus() {
   const h = hardware();
   return `<div class="debug-page">
     <div class="grid status-summary-grid">
-      ${Object.hasOwn(config(), 'fc_drift') ? `<section class="panel"><h2>${t('drift.heading')}</h2><div data-drift-status>${driftStatusHtml()}</div></section>` : ''}
+      ${hasOwn(c, 'fc_drift') ? `<section class="panel"><h2>${t('drift.heading')}</h2><div data-drift-status>${driftStatusHtml()}</div></section>` : ''}
       <section class="panel">
         <h2>${t('status.device')}</h2>
         <div class="metric"><span>${t('status.target')}</span><strong>${escapeHtml(state.target?.target || c.target || t('value.unknown'))}</strong></div>
@@ -4113,7 +4118,7 @@ function driftStatusHtml() {
 }
 
 function renderDriftSwitch() {
-  if (state.connectionStatus === 'connected' && !Object.hasOwn(config(), 'fc_drift')) return '';
+  if (state.connectionStatus === 'connected' && !hasOwn(config(), 'fc_drift')) return '';
   const d = flightConfigValue('fc_drift', DRIFT_DEFAULTS);
   const channels = (current) => pwmInputLabels.slice(4).map((label, index) =>
     `<option value="${index + 5}" ${selected(current, index + 5)}>${label}</option>`).join('');
@@ -4126,7 +4131,7 @@ function renderDriftSwitch() {
 }
 
 function renderDriftCard() {
-  if (state.connectionStatus === 'connected' && !Object.hasOwn(config(), 'fc_drift')) return `<details class="flight-setting-card"><summary>${t('drift.heading')}</summary><div class="flight-setting-card-body helper">${t('drift.unsupported')}</div></details>`;
+  if (state.connectionStatus === 'connected' && !hasOwn(config(), 'fc_drift')) return `<details class="flight-setting-card"><summary>${t('drift.heading')}</summary><div class="flight-setting-card-body helper">${t('drift.unsupported')}</div></details>`;
   const d = flightConfigValue('fc_drift', DRIFT_DEFAULTS);
   const beginner = state.beginnerMode;
   const detailed = !beginner && state.driftDetailed === true;
